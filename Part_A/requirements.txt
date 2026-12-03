@@ -1,0 +1,2 @@
+# Python 3.12 x64 권장. FFmpeg/ffprobe와 JS 런타임은 별도 설치.
+yt-dlp[default]==2026.11.23
