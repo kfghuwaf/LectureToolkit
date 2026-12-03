@@ -1,14 +1,20 @@
-﻿from __future__ import annotations
-
+"""SRT 문장 수정, 싱크 조절, UTF-8 저장. Subtitle Edit 5 CLI 연동."""
+from __future__ import annotations
 import argparse
 import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+if __package__:
+    from .c_support import srt_input, srt_output, run_seconv
+else:
+    from c_support import srt_input, srt_output, run_seconv
 
 TIME_PATTERN = re.compile(
-    r"^(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})(.*)$"
+    r'^(\d{2,}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*'
+    r'(\d{2,}):(\d{2}):(\d{2})[,.](\d{3})(.*)$'
 )
 
 
@@ -18,255 +24,164 @@ class SubtitleCue:
     start_ms: int
     end_ms: int
     lines: list[str]
-    extra_header: str = ""
+    extra_header: str = ''
 
 
-def _parse_ms(hours: str, minutes: str, seconds: str, millis: str) -> int:
-    return (
-        int(hours) * 3_600_000
-        + int(minutes) * 60_000
-        + int(seconds) * 1_000
-        + int(millis)
-    )
+def _parse_ms(hours, minutes, seconds, millis):
+    h, m, s, ms = map(int, (hours, minutes, seconds, millis))
+    if m >= 60 or s >= 60:
+        raise ValueError('잘못된 시간 형식입니다.')
+    return h * 3600000 + m * 60000 + s * 1000 + ms
 
 
-def _format_ms(ms: int) -> str:
-    safe_ms = max(0, int(ms))
-    hours = safe_ms // 3_600_000
-    rem = safe_ms % 3_600_000
-    minutes = rem // 60_000
-    rem = rem % 60_000
-    seconds = rem // 1_000
-    millis = rem % 1_000
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{millis:03d}"
+def _format_ms(ms):
+    if ms < 0:
+        raise ValueError('음수 시간은 저장할 수 없습니다.')
+    h, rem = divmod(ms, 3600000)
+    m, rem = divmod(rem, 60000)
+    s, milli = divmod(rem, 1000)
+    return f'{h:02d}:{m:02d}:{s:02d},{milli:03d}'
 
 
-def load_srt_cues(input_path: str | Path) -> list[SubtitleCue]:
-    path = Path(input_path)
-    raw = path.read_text(encoding="utf-8-sig")
-    normalized = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
-    if not normalized:
-        return []
-
-    blocks = re.split(r"\n\s*\n", normalized)
-    cues: list[SubtitleCue] = []
-
-    for block in blocks:
-        lines = block.split("\n")
-        if len(lines) < 2:
-            continue
-
-        try:
-            idx = int(lines[0].strip())
-        except ValueError:
-            idx = len(cues) + 1
-
-        match = TIME_PATTERN.match(lines[1].strip())
-        if not match:
-            continue
-
-        start_ms = _parse_ms(match.group(1), match.group(2), match.group(3), match.group(4))
-        end_ms = _parse_ms(match.group(5), match.group(6), match.group(7), match.group(8))
-        extra = match.group(9)
-        body_lines = lines[2:] if len(lines) > 2 else [""]
-
-        cues.append(
-            SubtitleCue(
-                index=idx,
-                start_ms=start_ms,
-                end_ms=end_ms,
-                lines=body_lines,
-                extra_header=extra,
-            )
-        )
-
+def load_srt_cues(input_path):
+    raw = srt_input(input_path).read_text(encoding='utf-8-sig').strip()
+    if not raw:
+        raise ValueError('빈 SRT 파일입니다.')
+    cues, seen = [], set()
+    for pos, block in enumerate(re.split(r'\n[ \t]*\n+', raw), 1):
+        lines = block.splitlines()
+        if len(lines) < 3 or not lines[0].strip().isdigit():
+            raise ValueError(f'{pos}번째 자막 블록 형식이 잘못되었습니다.')
+        index = int(lines[0])
+        match = TIME_PATTERN.fullmatch(lines[1].strip())
+        if not match or index in seen or index < 1:
+            raise ValueError(f'{pos}번째 자막 번호 또는 시간 형식이 잘못되었습니다.')
+        start = _parse_ms(*match.group(1, 2, 3, 4))
+        end = _parse_ms(*match.group(5, 6, 7, 8))
+        if end <= start:
+            raise ValueError(f'{index}번 자막 종료 시간이 시작 시간보다 늦어야 합니다.')
+        seen.add(index)
+        cues.append(SubtitleCue(index, start, end, lines[2:], match.group(9)))
     return cues
 
 
-def format_srt_text(cues: list[SubtitleCue], renumber: bool = True) -> str:
-    chunks: list[str] = []
-    for pos, cue in enumerate(cues, start=1):
-        cue_no = pos if renumber else cue.index
-        start_str = _format_ms(cue.start_ms)
-        end_str = _format_ms(cue.end_ms)
-        header = f"{start_str} --> {end_str}{cue.extra_header}"
-        body = "\n".join(cue.lines)
-        chunks.append(f"{cue_no}\n{header}\n{body}")
-    return "\n\n".join(chunks) + ("\n" if chunks else "")
+def format_srt_text(cues, renumber=True):
+    chunks = []
+    for pos, cue in enumerate(cues, 1):
+        no = pos if renumber else cue.index
+        body = '\n'.join(cue.lines)
+        if not body.strip() or any(not line.strip() for line in cue.lines):
+            raise ValueError(f'{no}번 자막 내용은 비어 있을 수 없습니다.')
+        if cue.end_ms <= cue.start_ms:
+            raise ValueError(f'{no}번 자막 시간이 잘못되었습니다.')
+        chunks.append(f'{no}\n{_format_ms(cue.start_ms)} --> '
+                      f'{_format_ms(cue.end_ms)}{cue.extra_header}\n{body}')
+    if not chunks:
+        raise ValueError('저장할 자막이 없습니다.')
+    return '\n\n'.join(chunks) + '\n'
 
 
-def save_srt_file(
-    cues: list[SubtitleCue],
-    output_path: str | Path,
-    renumber: bool = True,
-) -> Path:
-    """수정된 SRT 자막을 UTF-8로 저장하고 생성된 파일 경로를 반환합니다."""
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(format_srt_text(cues, renumber=renumber), encoding="utf-8")
+def _save_with_engine(cues, output_path, renumber=True, *, offset_ms=0,
+                      seconv=None, progress=None):
+    out = srt_output(output_path)
+    if any(c.start_ms + offset_ms < 0 for c in cues):
+        raise ValueError('싱크 조절 결과가 0초 이전입니다. 이동량을 줄이세요.')
+    # 별도 임시 폴더를 사용해 원본/기존 결과물을 보호한다.
+    with TemporaryDirectory(prefix='lecturetoolkit_c_') as tmp:
+        base = Path(tmp)
+        source = base / 'input.srt'
+        target = base / 'engine' / 'result.srt'
+        target.parent.mkdir()
+        # 문장 편집은 Python, 실제 시간 이동과 SRT 내보내기는 Subtitle Edit 담당.
+        source.write_text(format_srt_text(cues, renumber), encoding='utf-8-sig')
+        run_seconv(source, target, offset_ms, executable=seconv, progress=progress)
+        result = load_srt_cues(target)
+        if len(result) != len(cues):
+            raise RuntimeError('Subtitle Edit 처리 후 자막 개수가 달라졌습니다.')
+        for pos, (before, after) in enumerate(zip(cues, result), 1):
+            if (after.start_ms, after.end_ms) != (before.start_ms + offset_ms,
+                                                  before.end_ms + offset_ms):
+                raise RuntimeError(f'{pos}번째 자막의 시간 이동 결과가 일치하지 않습니다.')
+            if after.lines != before.lines:
+                raise RuntimeError(f'{pos}번째 자막의 내용이 엔진 처리 중 변경되었습니다.')
+            # 엔진이 번호를 다시 매겨도 기존 번호 유지 옵션을 보장한다.
+            after.index = pos if renumber else before.index
+        out.parent.mkdir(parents=True, exist_ok=True)
+        # x 모드: 검사 이후 다른 작업이 파일을 만들어도 덮어쓰지 않는다.
+        content = format_srt_text(result, renumber=False)
+        with out.open('x', encoding='utf-8', newline='\n') as f:
+            f.write(content)
     return out
 
 
-def edit_srt_text(
-    input_path: str | Path,
-    output_path: str | Path,
-    *,
-    cue_index: int | None = None,
-    new_text: str | None = None,
-    find_str: str | None = None,
-    replace_str: str = "",
-    renumber: bool = True,
-) -> Path:
-    """SRT 자막 내용을 수정(특정 번호 교체 또는 문자열 치환)하고 저장 경로를 반환합니다."""
-    cues = load_srt_cues(input_path)
+def save_srt_file(cues, output_path, renumber=True, *, seconv=None, progress=None):
+    return _save_with_engine(cues, output_path, renumber, seconv=seconv, progress=progress)
 
-    if find_str is not None and find_str != "":
+
+def _edit_cues(cues, cue_index=None, new_text=None, find_str=None, replace_str=''):
+    if (cue_index is None) != (new_text is None):
+        raise ValueError('자막 번호와 새 내용은 함께 지정해야 합니다.')
+    if find_str == '':
+        raise ValueError('검색 문자열은 비어 있을 수 없습니다.')
+    if find_str is not None:
         for cue in cues:
             cue.lines = [line.replace(find_str, replace_str) for line in cue.lines]
-
     if cue_index is not None:
-        if new_text is None:
-            raise ValueError("cue_index를 지정한 경우 new_text도 함께 전달해야 합니다.")
-        matched = False
-        split_lines = new_text.split("\\n") if "\\n" in new_text else (new_text.splitlines() or [""])
         for cue in cues:
             if cue.index == cue_index:
-                cue.lines = split_lines
-                matched = True
+                cue.lines = new_text.replace('\\n', '\n').splitlines()
                 break
-        if not matched:
-            raise ValueError(f"자막 번호 {cue_index}번을 찾을 수 없습니다.")
-
-    return save_srt_file(cues, output_path, renumber=renumber)
-
-
-def shift_srt_sync(
-    input_path: str | Path,
-    output_path: str | Path,
-    offset_ms: int,
-    *,
-    renumber: bool = True,
-) -> Path:
-    """SRT 자막 싱크를 밀리초(offset_ms) 단위로 조절하고 저장 경로를 반환합니다."""
-    cues = load_srt_cues(input_path)
-    delta = int(offset_ms)
-
-    for cue in cues:
-        new_start = max(0, cue.start_ms + delta)
-        new_end = max(new_start, cue.end_ms + delta)
-        cue.start_ms = new_start
-        cue.end_ms = new_end
-
-    return save_srt_file(cues, output_path, renumber=renumber)
+        else:
+            raise ValueError(f'자막 번호 {cue_index}번을 찾을 수 없습니다.')
+    return cues
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="SRT 자막 내용 수정, 싱크 조절 및 저장 도구 (UTF-8)"
-    )
-    parser.add_argument("input_srt", help="입력 SRT 파일 경로")
-    parser.add_argument("-o", "--output", required=True, help="저장할 SRT 파일 경로")
-    parser.add_argument(
-        "--shift-ms",
-        type=int,
-        default=0,
-        help="싱크 조절 시간(밀리초, 예: 1000 또는 -500)",
-    )
-    parser.add_argument(
-        "--index",
-        type=int,
-        default=None,
-        help="내용을 수정할 자막 번호",
-    )
-    parser.add_argument(
-        "--text",
-        type=str,
-        default=None,
-        help="--index 자막의 새 내용",
-    )
-    parser.add_argument(
-        "--find",
-        type=str,
-        default=None,
-        help="찾을 문자열",
-    )
-    parser.add_argument(
-        "--replace",
-        type=str,
-        default="",
-        help="바꿀 문자열",
-    )
-    parser.add_argument(
-        "--keep-index",
-        action="store_true",
-        help="기존 자막 번호 유지",
-    )
+def edit_srt_text(input_path, output_path, *, cue_index=None, new_text=None,
+                  find_str=None, replace_str='', renumber=True, seconv=None, progress=None):
+    cues = _edit_cues(load_srt_cues(input_path), cue_index, new_text, find_str, replace_str)
+    return save_srt_file(cues, output_path, renumber, seconv=seconv, progress=progress)
+
+
+def shift_srt_sync(input_path, output_path, offset_ms, *, renumber=True,
+                   seconv=None, progress=None):
+    return _save_with_engine(load_srt_cues(input_path), output_path, renumber,
+                             offset_ms=int(offset_ms), seconv=seconv, progress=progress)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description='Subtitle Edit 기반 SRT 편집 도구')
+    parser.add_argument('input_srt')
+    parser.add_argument('-o', '--output', help='출력 SRT 경로')
+    parser.add_argument('--output-dir', default='output', help='기본 출력 폴더')
+    parser.add_argument('--shift-ms', type=int, default=0)
+    parser.add_argument('--index', type=int)
+    parser.add_argument('--text')
+    parser.add_argument('--find')
+    parser.add_argument('--replace', default='')
+    parser.add_argument('--keep-index', action='store_true')
+    parser.add_argument('--seconv', help='Subtitle Edit 5 seconv 실행 파일 경로')
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-
-    if args.index is not None and args.text is None:
-        parser.error("--index를 사용할 때는 --text도 함께 지정해야 합니다.")
-
+    if (args.index is None) != (args.text is None):
+        parser.error('--index와 --text는 함께 지정해야 합니다.')
     try:
-        renumber = not args.keep_index
-        current_input = Path(args.input_srt)
-        temp_stage = Path(args.output).with_suffix(".tmp_srt_stage")
-
-        has_text_edit = (args.find is not None) or (args.index is not None)
-        has_sync_edit = args.shift_ms != 0
-
-        if has_text_edit and has_sync_edit:
-            edit_srt_text(
-                current_input,
-                temp_stage,
-                cue_index=args.index,
-                new_text=args.text,
-                find_str=args.find,
-                replace_str=args.replace,
-                renumber=renumber,
-            )
-            saved = shift_srt_sync(
-                temp_stage,
-                args.output,
-                args.shift_ms,
-                renumber=renumber,
-            )
-            if temp_stage.exists():
-                temp_stage.unlink()
-        elif has_text_edit:
-            saved = edit_srt_text(
-                current_input,
-                args.output,
-                cue_index=args.index,
-                new_text=args.text,
-                find_str=args.find,
-                replace_str=args.replace,
-                renumber=renumber,
-            )
-        elif has_sync_edit:
-            saved = shift_srt_sync(
-                current_input,
-                args.output,
-                args.shift_ms,
-                renumber=renumber,
-            )
-        else:
-            saved = save_srt_file(
-                load_srt_cues(current_input),
-                args.output,
-                renumber=renumber,
-            )
-
-        print(f"저장 완료: {saved}")
+        source = srt_input(args.input_srt)
+        out = args.output or Path(args.output_dir) / f'{source.stem}.edited.srt'
+        cues = _edit_cues(load_srt_cues(source), args.index, args.text,
+                          args.find, args.replace)
+        saved = _save_with_engine(cues, out, not args.keep_index,
+                                  offset_ms=args.shift_ms, seconv=args.seconv,
+                                  progress=print)
+        print(f'저장 완료: {saved}')
         return 0
-    except Exception as exc:
-        print(f"오류: {exc}", file=sys.stderr)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f'오류: {exc}', file=sys.stderr)
         return 1
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     raise SystemExit(main())
