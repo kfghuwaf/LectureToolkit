@@ -1,0 +1,4 @@
+# Windows 10/11, Python 3.12 x64. Tkinter/unittest는 Python 기본 구성.
+# FFmpeg/ffprobe, Deno, whisper.cpp, seconv 및 모델은 별도 준비 후 재사용.
+yt-dlp[default]==2026.11.23
+argostranslate==1.11.0

@@ -2,11 +2,26 @@
 import argparse
 import re
 from pathlib import Path
-import argostranslate.translate
 
 
 def translate_srt(input_file, output_file="korean.srt",
-                  source_lang="en"):
+                  source_lang="en", *, progress=None):
+
+    output = Path(output_file)
+    if output.suffix.lower() != '.srt':
+        raise ValueError('출력 파일은 .srt 형식이어야 합니다.')
+    if output.exists():
+        raise FileExistsError(f'기존 파일은 덮어쓰지 않습니다: {output}')
+    report = progress if progress is not None else print
+    if source_lang != 'ko':
+        import argostranslate.translate
+        languages = argostranslate.translate.get_installed_languages()
+        source = next((lang for lang in languages if lang.code == source_lang), None)
+        target = next((lang for lang in languages if lang.code == 'ko'), None)
+        translation = source.get_translation(target) if source and target else None
+        if translation is None:
+            raise RuntimeError(f'Argos {source_lang}→ko 모델이 없습니다. '
+                               f'argospm install translate-{source_lang}_ko 를 실행하세요.')
 
     content = Path(input_file).read_text(
         encoding="utf-8-sig"
@@ -34,22 +49,19 @@ def translate_srt(input_file, output_file="korean.srt",
         if source_lang == "ko":
             translated = text
         else:
-            translated = argostranslate.translate.translate(
-                text, source_lang, "ko"
-            )
+            translated = translation.translate(text)
 
         results.append(
             f"{number}\n{timestamp}\n{translated}"
         )
 
-        print("자막", number, "번역 완료")
+        report(f'자막 {number} 번역 완료')
 
-    Path(output_file).write_text(
-        "\n\n".join(results) + "\n",
-        encoding="utf-8"
-    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open('x', encoding='utf-8', newline='\n') as handle:
+        handle.write("\n\n".join(results) + "\n")
 
-    print("한국어 자막 생성 완료:", output_file)
+    report(f'한국어 자막 생성 완료: {output_file}')
     return str(output_file)
 
 

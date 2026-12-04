@@ -44,7 +44,8 @@ def run_seconv(source, target, offset_ms=0, *, executable=None, progress=None):
     if progress:
         progress('Subtitle Edit 처리 중...')
     result = subprocess.run(command, capture_output=True, text=True,
-                            encoding='utf-8', errors='replace', check=False)
+                            encoding='utf-8', errors='replace', check=False,
+                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if result.returncode != 0:
         raise RuntimeError(f'Subtitle Edit 실행 실패 ({result.returncode}): '
                            f'{result.stderr or result.stdout}')
