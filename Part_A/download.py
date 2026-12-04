@@ -78,7 +78,7 @@ def download_video(url, output_dir, quality="720", *, ffmpeg_path=None, progress
             "format": f"bv[ext=mp4]{ceiling}+ba[ext=m4a]/b[ext=mp4]{ceiling}",
             "merge_output_format": "mp4", "noplaylist": True,
             "paths": {"home": temp}, "outtmpl": "%(title).100s [%(id)s].%(ext)s",
-            "windowsfilenames": True, "quiet": True, "socket_timeout": 30,
+            "windowsfilenames": True, "quiet": True, "noprogress": True, "socket_timeout": 30,
             "retries": 3, "ffmpeg_location": str(Path(ffmpeg).parent),
             "progress_hooks": [hook],
         }
@@ -108,9 +108,10 @@ def main():
     parser.add_argument("--ffmpeg")
     args = parser.parse_args()
     try:
-        info = get_video_info(args.url)
-        print(f"제목: {info['title']}\n지원 높이: {info['heights']}")
-        if not args.info:
+        if args.info:
+            info = get_video_info(args.url)
+            print(f"제목: {info['title']}\n지원 높이: {info['heights']}")
+        else:
             print(download_video(args.url, args.output_dir, args.quality, ffmpeg_path=args.ffmpeg, progress=print))
     except (OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f"오류: {exc}\n")

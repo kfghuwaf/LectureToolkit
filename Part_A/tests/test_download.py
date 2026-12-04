@@ -12,6 +12,12 @@ URL = "https://www.youtube.com/watch?v=abcdefghijk"
 
 
 class DownloadTests(unittest.TestCase):
+    def test_cli_download_does_not_query_info_first(self):
+        with patch.object(sys, 'argv', ['download.py', URL]), patch.object(download, 'get_video_info') as info, patch.object(download, 'download_video', return_value='result.mp4') as get:
+            download.main()
+        info.assert_not_called()
+        get.assert_called_once()
+
     def test_url_validation(self):
         self.assertEqual(download.validate_url("https://youtu.be/abcdefghijk?list=ignored"), URL)
         self.assertEqual(download.validate_url("https://www.youtube.com/shorts/abcdefghijk"), URL)

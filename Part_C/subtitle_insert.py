@@ -66,7 +66,8 @@ def insert_subtitles(video_path, srt_path, output_path=None, *,
         if progress:
             progress('FFmpeg 자막 삽입 중...')
         result = subprocess.run(cmd, cwd=work, capture_output=True, text=True,
-                                encoding='utf-8', errors='replace', check=False)
+                                encoding='utf-8', errors='replace', check=False,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         if result.returncode != 0:
             raise RuntimeError(f'FFmpeg 실행 실패 ({result.returncode}): {result.stderr or result.stdout}')
         if not staged.is_file() or staged.stat().st_size == 0:
